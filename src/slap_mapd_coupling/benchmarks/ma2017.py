@@ -64,9 +64,48 @@ MA2017_MAP = """
 ...................................
 """
 
+
+
+def warehouse_map(column_blocks: int, row_blocks: int) -> str:
+    """Ma et al.'s warehouse pattern: blocks of shelves ten cells wide with a task endpoint row
+    above and below, corridors between the blocks, and two double columns of starting cells on
+    each side. `warehouse_map(2, 5)` is MA2017_MAP (Figure 4), `warehouse_map(8, 20)` their large
+    warehouse (Figure 6)."""
+    left, right = ".rr.rr.", "rr.rr."
+
+    def shelf_row(cell: str) -> str:
+        return left + "".join(cell * 10 + "." for _ in range(column_blocks)) + right
+
+    inner = left + "." * (11 * column_blocks) + right
+    rows = ["." * len(inner)]
+    for _ in range(row_blocks):
+        rows += [shelf_row(TASK_ENDPOINT), shelf_row("@"), shelf_row(TASK_ENDPOINT), inner]
+    rows[-1] = "." * len(inner)
+    return "\n".join(rows)
+
+
+# The large warehouse of Ma et al. (2017), Section 6 "Scalability" and Figure 6. The text calls it
+# an 81 x 81 grid, but Figure 6 has 81 rows and 101 columns (read cell by cell from the figure,
+# 2026-11-26). It has 3,200 task endpoints, 632 starting cells and 6,581 open cells.
+MA2017_LARGE_MAP = warehouse_map(8, 20)
+
+MAPS = {"small": MA2017_MAP, "large": MA2017_LARGE_MAP}
 NUM_TASKS = 500
+NUM_TASKS_BY_MAP = {"small": NUM_TASKS, "large": 1000}
 FREQUENCIES = (0.2, 0.5, 1.0, 2.0, 5.0, 10.0)
 FLEETS = (10, 20, 30, 40, 50)
+LARGE_FREQUENCY = 50.0
+LARGE_FLEETS = (100, 200, 300, 400, 500)
+
+# Figure 7 of Ma et al. (2017), Token Passing on the large warehouse at 50 tasks per timestep:
+# agents -> (service time, runtime per timestep in ms). They give no makespan there.
+MA2017_LARGE_TP: dict[int, tuple[float, float]] = {
+    100: (463.25, 90.83),
+    200: (330.19, 538.22),
+    300: (301.97, 1854.44),
+    400: (289.08, 3881.11),
+    500: (284.24, 6121.06),
+}
 
 # Table 1 of Ma et al. (2017), Token Passing: (frequency, agents) -> (makespan, service time,
 # runtime per timestep in ms).
@@ -129,9 +168,10 @@ class RunResult(BaseModel):
     num_diverged: int  # see planners/token_passing.py, should stay 0
 
 
-def instance(num_agents: int, seed: int) -> WarehouseGraph:
-    """The graph of Figure 4 with `num_agents` starting cells drawn from the seed."""
-    rows = parse_map(MA2017_MAP)
+def instance(num_agents: int, seed: int, layout: str = "small") -> WarehouseGraph:
+    """The graph of Figure 4 (Figure 6 for "large") with `num_agents` starting cells drawn from
+    the seed."""
+    rows = parse_map(MAPS[layout])
     candidates = cells(rows, START)
     if num_agents > len(candidates):
         raise ValueError(f"{num_agents} agents, but the map has {len(candidates)} starting cells.")
@@ -139,9 +179,14 @@ def instance(num_agents: int, seed: int) -> WarehouseGraph:
     return grid_graph(rows, starts)
 
 
-def task_sequence(frequency: float, seed: int, num_tasks: int = NUM_TASKS) -> list[PlannedTask]:
-    """The sequence of tasks, each added at the first t with k < (t + 1) f."""
-    endpoints = cells(parse_map(MA2017_MAP), TASK_ENDPOINT)
+def task_sequence(
+    frequency: float, seed: int, num_tasks: int | None = None, layout: str = "small"
+) -> list[PlannedTask]:
+    """The sequence of tasks, each added at the first t with k < (t + 1) f. Its length is the
+    map's (500 small, 1,000 large) unless `num_tasks` is given."""
+    if num_tasks is None:
+        num_tasks = NUM_TASKS_BY_MAP[layout]
+    endpoints = cells(parse_map(MAPS[layout]), TASK_ENDPOINT)
     rng = random.Random(seed + 1)  # not the stream that drew the starting cells
     rate = Fraction(frequency).limit_denominator(1000)
     sequence = []
@@ -204,10 +249,12 @@ def config_for(num_agents: int, frequency: float, seed: int, horizon: int) -> Ex
     )
 
 
-def run(num_agents: int, frequency: float, seed: int, horizon: int = 10_000) -> RunResult:
+def run(
+    num_agents: int, frequency: float, seed: int, horizon: int = 10_000, layout: str = "small"
+) -> RunResult:
     """One run, until every task is finished or the horizon is reached."""
-    graph = instance(num_agents, seed)
-    sequence = task_sequence(frequency, seed)
+    graph = instance(num_agents, seed, layout)
+    sequence = task_sequence(frequency, seed, layout=layout)
     planner = TokenPassingPlanner()
     env = TaskListEnv(graph, sequence, config_for(num_agents, frequency, seed, horizon), planner)
     while env.t < horizon:

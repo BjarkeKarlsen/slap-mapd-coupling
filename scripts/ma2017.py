@@ -7,6 +7,9 @@ service time next to theirs, and the difference in percent. Runtimes are given, 
 comparable, since theirs come from another implementation on another machine.
 
     python scripts/ma2017.py --seeds 5 --out DIR [--workers 8]
+
+With `--map large` it runs their large warehouse (Figure 6, 1,000 tasks, 50 tasks per timestep,
+100 to 500 agents) into `OUT/ma2017_large.jsonl` and `.md`, against their Figure 7.
 """
 
 from __future__ import annotations
@@ -19,7 +22,15 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Sequence
 
-from slap_mapd_coupling.benchmarks.ma2017 import FLEETS, FREQUENCIES, MA2017_TP, run
+from slap_mapd_coupling.benchmarks.ma2017 import (
+    FLEETS,
+    FREQUENCIES,
+    LARGE_FLEETS,
+    LARGE_FREQUENCY,
+    MA2017_LARGE_TP,
+    MA2017_TP,
+    run,
+)
 
 ROWS = "ma2017.jsonl"
 REPORT = "ma2017.md"
@@ -28,15 +39,22 @@ REPORT = "ma2017.md"
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--seeds", type=int, required=True, help="seeds 0 to SEEDS - 1")
-    parser.add_argument("--frequencies", type=float, nargs="+", default=list(FREQUENCIES))
-    parser.add_argument("--fleets", type=int, nargs="+", default=list(FLEETS))
+    parser.add_argument("--map", choices=("small", "large"), default="small")
+    parser.add_argument("--frequencies", type=float, nargs="+", default=None)
+    parser.add_argument("--fleets", type=int, nargs="+", default=None)
     parser.add_argument("--horizon", type=int, default=10_000, help="a run stops here at most")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
+    large = args.map == "large"
+    if args.frequencies is None:
+        args.frequencies = [LARGE_FREQUENCY] if large else list(FREQUENCIES)
+    if args.fleets is None:
+        args.fleets = list(LARGE_FLEETS) if large else list(FLEETS)
+    rows_name, report_name = ("ma2017_large.jsonl", "ma2017_large.md") if large else (ROWS, REPORT)
 
     args.out.mkdir(parents=True, exist_ok=True)
-    rows_path = args.out / ROWS
+    rows_path = args.out / rows_name
     rows = _read_rows(rows_path)
     done = {(row["frequency"], row["num_agents"], row["seed"]) for row in rows}
     todo = [
@@ -47,7 +65,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if (f, m, seed) not in done
     ]
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        futures = [pool.submit(run, m, f, seed, args.horizon) for m, f, seed in todo]
+        futures = [pool.submit(run, m, f, seed, args.horizon, args.map) for m, f, seed in todo]
         for future in as_completed(futures):
             row = future.result().model_dump()
             with rows_path.open("a", encoding="utf-8") as sink:
@@ -57,17 +75,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"f {row['frequency']} m {row['num_agents']} seed {row['seed']}: "
                 f"makespan {row['makespan']}, service {row['service_time']:.2f}"
             )
-    (args.out / REPORT).write_text(report(rows), encoding="utf-8")
+    (args.out / report_name).write_text(report(rows, large), encoding="utf-8")
     return 0
 
 
-def report(rows: list[dict[str, Any]]) -> str:
-    """The table of means over seeds next to Ma et al.'s Token Passing column."""
+def report(rows: list[dict[str, Any]], large: bool = False) -> str:
+    """The table of means over seeds next to Ma et al.'s Token Passing column (Table 1, or
+    Figure 7 for the large warehouse, which gives no makespan)."""
     groups: dict[tuple[float, int], list[dict[str, Any]]] = {}
     for row in rows:
         groups.setdefault((row["frequency"], row["num_agents"]), []).append(row)
     lines = [
-        "# Token Passing on the small warehouse of Ma et al. (2017)",
+        f"# Token Passing on the {'large' if large else 'small'} warehouse of Ma et al. (2017)",
         "",
         "Means over seeds, with the standard deviation over seeds in brackets. The difference is",
         "ours less theirs, in percent of theirs. Runtime is ms per timestep, and theirs comes from",
@@ -84,7 +103,11 @@ def report(rows: list[dict[str, Any]]) -> str:
         spans = [row["makespan"] for row in group if row["makespan"] is not None]
         service = [row["service_time"] for row in group]
         runtime = statistics.fmean(row["runtime_ms"] for row in group)
-        their_span, their_service, their_runtime = MA2017_TP.get(key, (None, None, None))
+        if large:
+            their_span = None
+            their_service, their_runtime = MA2017_LARGE_TP.get(key[1], (None, None))
+        else:
+            their_span, their_service, their_runtime = MA2017_TP.get(key, (None, None, None))
         span = statistics.fmean(spans) if spans else None
         mean_service = statistics.fmean(service)
         service_diffs.append(_diff(mean_service, their_service))

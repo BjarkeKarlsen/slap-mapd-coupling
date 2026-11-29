@@ -85,3 +85,29 @@ def test_short_run_finishes_every_task_without_divergence() -> None:
     assert result.finished == 500
     assert result.makespan is not None
     assert result.num_diverged == 0
+
+
+def test_pattern_rebuilds_figure_4_and_the_large_map() -> None:
+    from slap_mapd_coupling.benchmarks.ma2017 import MA2017_LARGE_MAP, MA2017_MAP, warehouse_map
+
+    assert parse_map(warehouse_map(2, 5)) == parse_map(MA2017_MAP)
+    rows = parse_map(MA2017_LARGE_MAP)
+    assert (len(rows), len(rows[0])) == (81, 101)  # Figure 6, read cell by cell
+    assert len(cells(rows, TASK_ENDPOINT)) == 3200
+    assert len(cells(rows, START)) == 632
+    assert sum(ch != "@" for row in rows for ch in row) == 6581
+
+
+def test_large_layout_draws_from_the_large_map() -> None:
+    from slap_mapd_coupling.benchmarks.ma2017 import MA2017_LARGE_MAP, instance, task_sequence
+
+    rows = parse_map(MA2017_LARGE_MAP)
+    graph = instance(500, 0, "large")
+    assert len(graph.vertices) == 6581  # unused starting cells stay plain cells
+    sequence = task_sequence(50.0, 0, layout="large")
+    assert len(sequence) == 1000
+    assert sequence[-1].added == 19  # 50 a step, so the last of 1,000 joins at step 19
+    endpoints = set(cells(rows, TASK_ENDPOINT))
+    assert all(t.pickup in endpoints and t.delivery in endpoints for t in sequence)
+    # The small map's default is unchanged.
+    assert task_sequence(0.2, 0) == task_sequence(0.2, 0, layout="small")
