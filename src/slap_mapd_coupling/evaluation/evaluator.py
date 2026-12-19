@@ -24,6 +24,7 @@ from slap_mapd_coupling.evaluation.metrics import RunMetrics
 from slap_mapd_coupling.evaluation.trace import DEFAULT_STOCK_EVERY, EpisodeTraceWriter
 from slap_mapd_coupling.planners import get_planner
 from slap_mapd_coupling.planners.driver import step_with_planner
+from slap_mapd_coupling.storage.arrival import PutAwayRule
 from slap_mapd_coupling.planners.registry import PlannerName
 
 if TYPE_CHECKING:  # a planner run must not import Ray
@@ -114,6 +115,34 @@ def run_episode(
     return metrics
 
 
+def run_planner_episode(
+    graph: WarehouseGraph,
+    skus: Mapping[SkuId, SkuType],
+    initial_storage_counts: Mapping[SkuId, Mapping[VertexId, int]],
+    storage_capacities: Mapping[VertexId, float],
+    config: ExperimentConfig,
+    *,
+    putaway_rule: PutAwayRule | None = None,
+) -> tuple[WarehouseMAPDEnv, RunMetrics]:
+    """One full planner episode, like `run_episode`, that also returns the simulator core, so
+    the caller can read its tasks and log. `putaway_rule` replaces the put-away rule of the
+    storage mode, as the learned rule needs (storage/learned.py)."""
+    if config.planner is None:
+        raise ValueError("run_planner_episode needs a planner config.")
+    env, step = _planner_run(
+        graph,
+        skus,
+        initial_storage_counts,
+        storage_capacities,
+        config,
+        config.planner,
+        putaway_rule=putaway_rule,
+    )
+    for _ in range(config.horizon):
+        step()
+    return env, _to_run_metrics(env, config)
+
+
 def episode_timing(env: WarehouseMAPDEnv, config: ExperimentConfig) -> dict[str, Any]:
     """The timing log of one episode: who ran, then seconds and calls per part of the step.
     Routing is whatever produced the actions (planning, or observations and forward pass for a
@@ -146,6 +175,8 @@ def _planner_run(
     storage_capacities: Mapping[VertexId, float],
     config: ExperimentConfig,
     planner_name: PlannerName,
+    *,
+    putaway_rule: PutAwayRule | None = None,
 ) -> tuple[WarehouseMAPDEnv, Callable[[], None]]:
     """The simulator core of a planner run, and a function that advances it one
     step with the planner driver. A planner that picks its own tasks is the
@@ -153,7 +184,13 @@ def _planner_run(
     planner = get_planner(planner_name)
     assigner = planner if isinstance(planner, Assigner) else None
     env = WarehouseMAPDEnv(
-        graph, skus, initial_storage_counts, storage_capacities, config, assigner=assigner
+        graph,
+        skus,
+        initial_storage_counts,
+        storage_capacities,
+        config,
+        assigner=assigner,
+        putaway_rule=putaway_rule,
     )
     return env, lambda: step_with_planner(env, planner)
 
