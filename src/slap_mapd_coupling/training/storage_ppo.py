@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import multiprocessing
+import os
 import time
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -180,7 +181,13 @@ def _router_policy(checkpoint: Path) -> ModulePolicy:
     """The frozen controller of a checkpoint, loaded once per process."""
     key = str(checkpoint)
     if key not in _ROUTERS:
-        _ROUTERS[key] = ModulePolicy(load_module(checkpoint))
+        # SLAP_ROUTER_DEVICE=cuda runs the controller's forward pass on the GPU. The episode it
+        # plays is the same, to the last task and the last return (2026-12-19). It is not
+        # faster everywhere: on the 8-core PC, four workers at one torch thread each took 23 to
+        # 28 s an iteration of 4 episodes of 2 000 steps on the CPU and 34 to 37 s sharing the
+        # GPU. A single process on 8 torch threads is slower still (46 s for 1 000 steps).
+        device = os.environ.get("SLAP_ROUTER_DEVICE") or None
+        _ROUTERS[key] = ModulePolicy(load_module(checkpoint), device)
     return _ROUTERS[key]
 
 
