@@ -78,18 +78,41 @@ class StoragePolicy(nn.Module):
         self.register_buffer("edge_index", edge_index.long(), persistent=False)
         self.register_buffer("storage_index", storage_index.long(), persistent=False)
 
+    def bind(self, edge_index: torch.Tensor, storage_index: torch.Tensor) -> None:
+        """Point the network at another warehouse of the same kind, which has its own edges and
+        storage vertices. The weights do not depend on the graph, so one policy plays them all."""
+        self.edge_index = edge_index.long().to(self.edge_index.device)
+        self.storage_index = storage_index.long().to(self.storage_index.device)
+
     def forward(
-        self, node_features: torch.Tensor, sku_features: torch.Tensor, mask: torch.Tensor
+        self,
+        node_features: torch.Tensor,
+        sku_features: torch.Tensor,
+        mask: torch.Tensor,
+        edge_index: torch.Tensor | None = None,
+        storage_index: torch.Tensor | None = None,
+        edge_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Logits [B, S], -inf where `mask` [B, S] is False, and the value [B].
-        node_features [B, N, node_feature_dim], sku_features [B, sku_feature_dim]."""
+        node_features [B, N, node_feature_dim], sku_features [B, sku_feature_dim]. The graph is
+        the one bound to the policy, or, for a batch that mixes warehouses of one size, each
+        sample's own: edge_index [B, E, 2] padded to the longest, with edge_mask [B, E] marking
+        the real edges, and storage_index [B, S]."""
         batch, num_nodes, _ = node_features.shape
         node_mask = torch.ones(batch, num_nodes, device=node_features.device)
-        edges = self.edge_index.unsqueeze(0).expand(batch, -1, -1)
-        edge_mask = torch.ones(batch, edges.shape[1], device=node_features.device)
+        if edge_index is None:
+            edges = self.edge_index.unsqueeze(0).expand(batch, -1, -1)
+        else:
+            edges = edge_index
+        if edge_mask is None:
+            edge_mask = torch.ones(batch, edges.shape[1], device=node_features.device)
         h = self.encoder.embed_padded(node_features, node_mask, edges, edge_mask)  # [B, N, D]
         z = torch.cat([h.mean(dim=1), sku_features], dim=-1)  # [B, readout]
-        shelves = h[:, self.storage_index]  # [B, S, D]
+        if storage_index is None:
+            shelves = h[:, self.storage_index]  # [B, S, D]
+        else:
+            rows = torch.arange(batch, device=h.device).unsqueeze(1)
+            shelves = h[rows, storage_index]  # [B, S, D]
         pairs = torch.cat([z.unsqueeze(1).expand(-1, shelves.shape[1], -1), shelves], dim=-1)
         logits = self.score(pairs).squeeze(-1)
         logits = logits.masked_fill(~mask, float("-inf"))

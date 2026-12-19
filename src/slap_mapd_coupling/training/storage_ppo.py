@@ -32,7 +32,7 @@ from __future__ import annotations
 import json
 import multiprocessing
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Sequence
@@ -45,7 +45,7 @@ from pydantic import BaseModel, ConfigDict, NonNegativeFloat, PositiveFloat, Pos
 
 from slap_mapd_coupling.core.experiment_config import ExperimentConfig, StorageMode
 from slap_mapd_coupling.environment.multi_agent_env import WarehouseMAPDEnv
-from slap_mapd_coupling.evaluation.evaluator import run_planner_episode
+from slap_mapd_coupling.evaluation.evaluator import run_controller_episode, run_planner_episode
 from slap_mapd_coupling.evaluation.metrics import RunMetrics
 from slap_mapd_coupling.models.storage_policy import StoragePolicy, StoragePolicyConfig
 from slap_mapd_coupling.storage.learned import (
@@ -58,6 +58,9 @@ from slap_mapd_coupling.storage.learned import (
     loaded_summary,
 )
 from slap_mapd_coupling.training.config import split_seeds
+from slap_mapd_coupling.training.evaluate_run import load_run_spec
+from slap_mapd_coupling.training.policy import ModulePolicy
+from slap_mapd_coupling.training.trainer import load_module
 from slap_mapd_coupling.training.spec import (
     Study,
     TrainingSpec,
@@ -88,25 +91,63 @@ class StoragePPOConfig(BaseModel):
 
 
 @dataclass(frozen=True)
-class PilotSetup:
-    """What every episode of the pilot on one spec shares."""
+class Scenario:
+    """The warehouse of one episode seed (training/warehouses.py), with the storage graph of
+    the learned rule on it. Every seed plays its own warehouse, as in the thesis."""
 
-    spec: TrainingSpec
-    study: Study
+    seed: int
+    graph: Any
+    skus: Any
+    counts: Any
+    capacities: Any
+    zones: Any
     storage_graph: StorageGraph
 
 
+@dataclass(frozen=True)
+class PilotSetup:
+    """What every episode of the pilot on one spec shares. With `router`, the checkpoint of a
+    trained controller, the episodes are played by that controller, frozen, and not by Token
+    Passing. Then `spec` is the spec of the controller's run."""
+
+    spec: TrainingSpec
+    study: Study
+    router: Path | None = None
+    scenarios: dict = field(default_factory=dict, compare=False, repr=False)
+
+    def scenario(self, seed: int) -> Scenario:
+        """The scenario of `seed`, built once per process."""
+        if seed not in self.scenarios:
+            study = self.study
+            if study.pool is not None:
+                built = study.pool.warehouse(seed)
+                instance, skus, counts = built.instance, built.skus, built.counts
+                capacities, zones = built.capacities, built.zones
+            else:
+                instance, skus, counts = study.instance, study.skus, study.counts
+                capacities, zones = study.capacities, study.arm.zones
+            graph = instance.graph
+            role = "receiving" if self.spec.arrival.receiving == "receiving" else "delivery"
+            receiving = sorted(v for v, vertex in graph.vertices.items() if getattr(vertex.role, role))
+            self.scenarios[seed] = Scenario(
+                seed, graph, skus, counts, capacities, zones, StorageGraph(graph, receiving)
+            )
+        return self.scenarios[seed]
+
+
 @lru_cache(maxsize=4)
-def pilot_setup(spec_path: str) -> PilotSetup:
-    """The setup of the spec at `spec_path`, built once per process."""
-    spec = load_spec(Path(spec_path))
+def pilot_setup(spec_path: str, router: str | None = None) -> PilotSetup:
+    """The setup of the spec at `spec_path`, built once per process. `router` is the folder of a
+    checkpoint of a trained controller, such as .../PPO_x/checkpoint_000027, whose own spec
+    is then the spec."""
+    if router is None:
+        spec, checkpoint = load_spec(Path(spec_path)), None
+    else:
+        checkpoint = Path(router)
+        spec = load_run_spec(checkpoint.parents[2])
     if spec.arrival is None or spec.arrival.putaway != "robots":
-        raise ValueError("the storage pilot needs the arrival model with robots carrying put-away.")
-    study = build_study(spec)
-    graph = study.instance.graph
-    role = "receiving" if spec.arrival.receiving == "receiving" else "delivery"
-    receiving = sorted(v for v, vertex in graph.vertices.items() if getattr(vertex.role, role))
-    return PilotSetup(spec, study, StorageGraph(graph, receiving))
+        raise ValueError("the learned rule needs the arrival model with robots carrying put-away.")
+    return PilotSetup(spec, build_study(spec), checkpoint)
 
 
 def planner_config(spec: TrainingSpec, seed: int, mode: StorageMode) -> ExperimentConfig:
@@ -118,10 +159,23 @@ def planner_config(spec: TrainingSpec, seed: int, mode: StorageMode) -> Experime
 
 
 def build_policy(setup: PilotSetup, config: StoragePolicyConfig) -> StoragePolicy:
-    sg = setup.storage_graph
+    """A policy bound to the warehouse of the first training seed. `play` binds it to the
+    warehouse of each episode, which changes no weight."""
+    sg = setup.scenario(split_seeds(setup.study.seed_split).train[0]).storage_graph
     return StoragePolicy(
         config, len(VERTEX_FEATURES), len(SKU_FEATURES), sg.edge_index, sg.storage_index
     )
+
+
+_ROUTERS: dict[str, ModulePolicy] = {}
+
+
+def _router_policy(checkpoint: Path) -> ModulePolicy:
+    """The frozen controller of a checkpoint, loaded once per process."""
+    key = str(checkpoint)
+    if key not in _ROUTERS:
+        _ROUTERS[key] = ModulePolicy(load_module(checkpoint))
+    return _ROUTERS[key]
 
 
 def play(
@@ -134,26 +188,47 @@ def play(
     draw_seed: int | None = None,
     greedy: bool = False,
 ) -> tuple[WarehouseMAPDEnv, RunMetrics, LearnedPutAway | None]:
-    """One Token Passing episode on scenario `seed`. Under "learned" the rule draws from
+    """One episode on the warehouse of scenario `seed`, routed by Token Passing or, when the
+    setup has a router, by that controller, frozen. Under "learned" the rule draws from
     `policy`, or uniformly with `random_rule`, seeded by `draw_seed` (the scenario seed if
     None). The other modes run their registered rule."""
-    config = planner_config(setup.spec, seed, mode)
-    study = setup.study
+    scenario = setup.scenario(seed)
     rule = None
     if mode == "learned":
         if (policy is None) != random_rule:
             raise ValueError("'learned' needs exactly one of a policy and random_rule.")
-        rule = LearnedPutAway(setup.storage_graph, policy, config.storage_epoch_length or 0)
+        if policy is not None:
+            policy.bind(scenario.storage_graph.edge_index, scenario.storage_graph.storage_index)
+        config = build_experiment_config(setup.spec, seed, mode)
+        rule = LearnedPutAway(scenario.storage_graph, policy, config.storage_epoch_length or 0)
         rule.greedy = greedy
         rule.start_episode(seed if draw_seed is None else draw_seed)
-    env, metrics = run_planner_episode(
-        study.instance.graph,
-        study.skus,
-        study.counts,
-        study.capacities,
-        config,
-        putaway_rule=rule,
-    )
+    if setup.router is None:
+        config = planner_config(setup.spec, seed, mode)
+        env, metrics = run_planner_episode(
+            scenario.graph,
+            scenario.skus,
+            scenario.counts,
+            scenario.capacities,
+            config,
+            putaway_rule=rule,
+        )
+    else:
+        config = build_experiment_config(setup.spec, seed, mode)
+        study = setup.study
+        env, metrics = run_controller_episode(
+            scenario.graph,
+            scenario.skus,
+            scenario.counts,
+            scenario.capacities,
+            config,
+            policy=_router_policy(setup.router),
+            encoding_config=study.arm.encoding,
+            pooling=study.arm.pooling,
+            zones=scenario.zones,
+            pool=study.pool,
+            putaway_rule=rule,
+        )
     return env, metrics, rule
 
 
@@ -164,6 +239,8 @@ class EpisodeBatch:
     node_features: np.ndarray  # [n, N, F]
     sku_features: np.ndarray  # [n, len(SKU_FEATURES)]
     masks: np.ndarray  # [n, S]
+    edge_index: np.ndarray  # [E, 2], the graph of the warehouse the episode played
+    storage_index: np.ndarray  # [S]
     actions: np.ndarray  # [n]
     log_probs: np.ndarray  # [n]
     values: np.ndarray  # [n]
@@ -174,13 +251,13 @@ class EpisodeBatch:
     loaded: LoadedSummary  # the credit's own measure, not a thesis measure
 
 
-def training_episode(
-    job: tuple[str, dict[str, Any], dict[str, Any], int, int, str],
-) -> EpisodeBatch:
-    """A pool job: (spec path, policy config, state dict, scenario seed, draw seed, credit)."""
-    spec_path, policy_config, state_dict, seed, draw_seed, credit_mode = job
+def training_episode(job: tuple) -> EpisodeBatch:
+    """A pool job: (spec path, policy config, state dict, scenario seed, draw seed, credit) and
+    optionally the folder of the router's checkpoint."""
+    spec_path, policy_config, state_dict, seed, draw_seed, credit_mode, *rest = job
+    router = rest[0] if rest else None
     torch.set_num_threads(1)
-    setup = pilot_setup(spec_path)
+    setup = pilot_setup(spec_path, router)
     policy = build_policy(setup, StoragePolicyConfig(**policy_config))
     policy.load_state_dict(state_dict)
     policy.eval()
@@ -195,12 +272,15 @@ def training_episode(
         picks=credit_mode != "putaway",
         measure="service" if credit_mode == "service" else "loaded",
     )
-    scale = setup.storage_graph.mean_trip
+    scenario = setup.scenario(seed)
+    scale = scenario.storage_graph.mean_trip
     choices = rule.choices
     return EpisodeBatch(
         node_features=np.stack([c.node_features for c in choices]),
         sku_features=np.stack([c.sku_features for c in choices]),
         masks=np.stack([c.mask for c in choices]),
+        edge_index=scenario.storage_graph.edge_index.numpy(),
+        storage_index=scenario.storage_graph.storage_index.numpy(),
         actions=np.array([c.action for c in choices]),
         log_probs=np.array([c.log_prob for c in choices], dtype=np.float32),
         values=np.array([c.value for c in choices], dtype=np.float32),
@@ -244,6 +324,26 @@ def ppo_update(
     nodes = torch.from_numpy(np.concatenate([e.node_features for e in episodes]))
     skus = torch.from_numpy(np.concatenate([e.sku_features for e in episodes]))
     masks = torch.from_numpy(np.concatenate([e.masks for e in episodes]))
+    # Each choice carries the graph of the warehouse it was made on, since the episodes of a
+    # batch play different seeds.
+    # The warehouses have the same vertices and shelves but not the same number of edges, so the
+    # edges are padded to the longest and masked.
+    longest = max(len(e.edge_index) for e in episodes)
+    padded = [
+        np.pad(e.edge_index, ((0, longest - len(e.edge_index)), (0, 0))) for e in episodes
+    ]
+    real = [np.arange(longest) < len(e.edge_index) for e in episodes]
+    edges = torch.from_numpy(
+        np.concatenate([np.repeat(p[None], len(e.actions), axis=0) for p, e in zip(padded, episodes)])
+    )
+    edge_masks = torch.from_numpy(
+        np.concatenate(
+            [np.repeat(r[None], len(e.actions), axis=0) for r, e in zip(real, episodes)]
+        )
+    ).float()
+    shelves = torch.from_numpy(
+        np.concatenate([np.repeat(e.storage_index[None], len(e.actions), axis=0) for e in episodes])
+    )
     actions = torch.from_numpy(np.concatenate([e.actions for e in episodes]))
     old_log_probs = torch.from_numpy(np.concatenate([e.log_probs for e in episodes]))
 
@@ -254,7 +354,9 @@ def ppo_update(
         order = torch.randperm(len(actions), generator=generator)
         for start in range(0, len(order), config.minibatch_size):
             idx = order[start : start + config.minibatch_size]
-            logits, value = policy(nodes[idx], skus[idx], masks[idx])
+            logits, value = policy(
+                nodes[idx], skus[idx], masks[idx], edges[idx], shelves[idx], edge_masks[idx]
+            )
             log_probs = torch.log_softmax(logits, dim=-1)
             chosen = log_probs.gather(1, actions[idx].unsqueeze(1)).squeeze(1)
             probs = log_probs.exp()
@@ -317,6 +419,7 @@ def train(
     resume: Path | None = None,
     max_hours: float | None = None,
     update_threads: int = 2,
+    router: Path | None = None,
 ) -> Path:
     """Trains the storage policy for `iterations` iterations and returns the last checkpoint.
     Writes `settings.json`, one line per iteration to `progress.jsonl`, and checkpoints under
@@ -327,7 +430,8 @@ def train(
     torch.set_num_threads(update_threads)
     ppo_config = ppo_config or StoragePPOConfig()
     policy_config = policy_config or StoragePolicyConfig()
-    setup = pilot_setup(str(spec_path))
+    router_arg = None if router is None else str(router)
+    setup = pilot_setup(str(spec_path), router_arg)
     seed_split = setup.study.seed_split
     train_seeds = split_seeds(seed_split).train
     torch.manual_seed(seed_split.training_seed)
@@ -353,7 +457,8 @@ def train(
                 "policy": policy.config.model_dump(),
                 "vertex_features": VERTEX_FEATURES,
                 "sku_features": SKU_FEATURES,
-                "reward_scale_mean_trip": setup.storage_graph.mean_trip,
+                "router": router_arg,
+                "reward_scale_mean_trip_first_seed": setup.scenario(train_seeds[0]).storage_graph.mean_trip,
             },
             indent=2,
         )
@@ -378,6 +483,7 @@ def train(
                         seed,
                         episodes_played,
                         ppo_config.credit,
+                        router_arg,
                     )
                 )
                 episodes_played += 1
@@ -443,12 +549,13 @@ def train(
 EVALUATION_RULES = ("fixed", "demand", "congestion", "random", "learned")
 
 
-def evaluation_job(job: tuple[str, str, int, str | None]) -> dict[str, Any]:
-    """A pool job: (spec path, rule, scenario seed, checkpoint path). One RunMetrics row of the
-    rule on the seed, with the rule's name under "rule" and its loaded time added."""
-    spec_path, rule, seed, checkpoint = job
+def evaluation_job(job: tuple) -> dict[str, Any]:
+    """A pool job: (spec path, rule, scenario seed, checkpoint path) and optionally the folder of
+    the router's checkpoint. One RunMetrics row of the rule on the seed, with the rule's name
+    under "rule" and its loaded time added."""
+    spec_path, rule, seed, checkpoint, *rest = job
     torch.set_num_threads(1)
-    setup = pilot_setup(spec_path)
+    setup = pilot_setup(spec_path, rest[0] if rest else None)
     if rule == "learned":
         if checkpoint is None:
             raise ValueError("the learned rule needs a checkpoint.")

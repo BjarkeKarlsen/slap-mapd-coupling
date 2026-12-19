@@ -107,6 +107,7 @@ from slap_mapd_coupling.models.window_tables import (
     compact_rllib_dict,
     keyed_position,
 )
+from slap_mapd_coupling.storage.arrival import PutAwayRule
 
 Zones = Sequence[frozenset[VertexId]]
 
@@ -275,6 +276,7 @@ class WarehouseMAPDMultiAgentEnv(MultiAgentEnv):
         first_seed_index: int = 0,
         seed_from_cycle: bool = False,
         key_prefix: int = 0,
+        putaway_rule: Optional[PutAwayRule] = None,
     ) -> None:
         check_arm(config.controller, pooling, zones)
         assert config.controller is not None  # check_arm rejects a planner
@@ -291,6 +293,8 @@ class WarehouseMAPDMultiAgentEnv(MultiAgentEnv):
         self._warehouse_seed: Optional[int] = None
         self.controller: ControllerArchitecture = config.controller
         self._config = config
+        # A put-away rule passed in, the learned one, which carries a network (storage/learned.py).
+        self._putaway_rule = putaway_rule
         self._encoding_config = encoding_config
         self._pooling = pooling
         self._d_max = max_out_degree(graph)
@@ -329,7 +333,7 @@ class WarehouseMAPDMultiAgentEnv(MultiAgentEnv):
         self.action_spaces = {aid: per_agent_action_space for aid in self.agents}
 
         self.core = WarehouseMAPDEnv(
-            graph, skus, initial_storage_counts, storage_capacities, config
+            graph, skus, initial_storage_counts, storage_capacities, config, putaway_rule=putaway_rule
         )
         self.last_seed: Optional[int] = None  # the seed the most recent reset() actually used
         # True on the sub-step that ran the core, false on every other one.
@@ -353,7 +357,12 @@ class WarehouseMAPDMultiAgentEnv(MultiAgentEnv):
         self.window_tables = self._pool.tables(seed)
         self._position = keyed_position(self.window_tables.position(), seed)
         self.core = WarehouseMAPDEnv(
-            graph, built.skus, built.counts, built.capacities, self._config
+            graph,
+            built.skus,
+            built.counts,
+            built.capacities,
+            self._config,
+            putaway_rule=self._putaway_rule,
         )
         self._warehouse_seed = seed
 

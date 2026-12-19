@@ -143,6 +143,41 @@ def run_planner_episode(
     return env, _to_run_metrics(env, config)
 
 
+def run_controller_episode(
+    graph: WarehouseGraph,
+    skus: Mapping[SkuId, SkuType],
+    initial_storage_counts: Mapping[SkuId, Mapping[VertexId, int]],
+    storage_capacities: Mapping[VertexId, float],
+    config: ExperimentConfig,
+    *,
+    policy: ModulePolicy,
+    encoding_config: LocalSubgraphEncodingConfig,
+    pooling: Pooling,
+    zones: Sequence[frozenset[VertexId]] | None = None,
+    pool: Any = None,
+    putaway_rule: PutAwayRule | None = None,
+) -> tuple[WarehouseMAPDEnv, RunMetrics]:
+    """One full episode of a learned arm, like `run_episode`, that also returns the simulator
+    core, so the caller can read its tasks and log. `putaway_rule` replaces the put-away rule
+    of the storage mode, as the learned rule needs (storage/learned.py)."""
+    env, step = _controller_run(
+        graph,
+        skus,
+        initial_storage_counts,
+        storage_capacities,
+        config,
+        policy,
+        encoding_config,
+        zones,
+        pooling,
+        pool,
+        putaway_rule=putaway_rule,
+    )
+    for _ in range(config.horizon):
+        step()
+    return env, _to_run_metrics(env, config)
+
+
 def episode_timing(env: WarehouseMAPDEnv, config: ExperimentConfig) -> dict[str, Any]:
     """The timing log of one episode: who ran, then seconds and calls per part of the step.
     Routing is whatever produced the actions (planning, or observations and forward pass for a
@@ -206,6 +241,8 @@ def _controller_run(
     zones: Sequence[frozenset[VertexId]] | None,
     pooling: Pooling | None,
     pool: Any = None,
+    *,
+    putaway_rule: PutAwayRule | None = None,
 ) -> tuple[WarehouseMAPDEnv, Callable[[], None]]:
     """The simulator core of a learned arm, reset for the episode, and a function
     that advances it one timestep through the adapter and the policy. A timestep is
@@ -228,6 +265,7 @@ def _controller_run(
         pooling=pooling,
         zones=zones,
         pool=pool,
+        putaway_rule=putaway_rule,
     )
     observations: dict[str, Any]
     observations, _ = adapter.reset(seed=config.seed)

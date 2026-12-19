@@ -75,6 +75,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     trainer.add_argument("--resume", type=Path, default=None)
     trainer.add_argument("--max-hours", type=float, default=None, help="wall-clock limit")
     trainer.add_argument(
+        "--router",
+        type=Path,
+        default=None,
+        help="the folder of a checkpoint of a trained controller (PPO_x/checkpoint_000027), which "
+        "then routes every episode, frozen, instead of Token Passing. --config is not read.",
+    )
+    trainer.add_argument(
         "--set",
         action="append",
         default=[],
@@ -88,6 +95,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     evaluator.add_argument("--out", type=Path, required=True)
     evaluator.add_argument("--workers", type=int, default=1)
     evaluator.add_argument("--rules", nargs="+", default=list(EVALUATION_RULES))
+    evaluator.add_argument("--router", type=Path, default=None, help="as for train")
     args = parser.parse_args(argv)
 
     if args.command == "train":
@@ -102,13 +110,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             checkpoint_every=args.checkpoint_every,
             resume=args.resume,
             max_hours=args.max_hours,
+            router=args.router,
         )
         print(f"last checkpoint: {last}")
         return 0
 
     if "learned" in args.rules and args.checkpoint is None:
         parser.error("the learned rule needs --checkpoint")
-    setup = pilot_setup(str(args.config))
+    router = None if args.router is None else str(args.router)
+    setup = pilot_setup(str(args.config), router)
     seeds = split_seeds(setup.study.seed_split).test[: args.seeds]
     args.out.mkdir(parents=True, exist_ok=True)
     rows_path = args.out / ROWS
@@ -116,7 +126,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     done = {(row["rule"], row["seed"]) for row in rows}
     checkpoint = None if args.checkpoint is None else str(args.checkpoint)
     jobs = [
-        (str(args.config), rule, seed, checkpoint)
+        (str(args.config), rule, seed, checkpoint, router)
         for rule in args.rules
         for seed in seeds
         if (rule, seed) not in done
