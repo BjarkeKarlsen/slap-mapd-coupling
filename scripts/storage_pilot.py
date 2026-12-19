@@ -96,6 +96,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     evaluator.add_argument("--workers", type=int, default=1)
     evaluator.add_argument("--rules", nargs="+", default=list(EVALUATION_RULES))
     evaluator.add_argument("--router", type=Path, default=None, help="as for train")
+    for sub in (trainer, evaluator):
+        sub.add_argument(
+            "--horizon", type=int, default=None, help="episode length, the spec's when not given"
+        )
     args = parser.parse_args(argv)
 
     if args.command == "train":
@@ -111,6 +115,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             resume=args.resume,
             max_hours=args.max_hours,
             router=args.router,
+            horizon=args.horizon,
         )
         print(f"last checkpoint: {last}")
         return 0
@@ -118,7 +123,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if "learned" in args.rules and args.checkpoint is None:
         parser.error("the learned rule needs --checkpoint")
     router = None if args.router is None else str(args.router)
-    setup = pilot_setup(str(args.config), router)
+    setup = pilot_setup(str(args.config), router, args.horizon)
     seeds = split_seeds(setup.study.seed_split).test[: args.seeds]
     args.out.mkdir(parents=True, exist_ok=True)
     rows_path = args.out / ROWS
@@ -126,7 +131,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     done = {(row["rule"], row["seed"]) for row in rows}
     checkpoint = None if args.checkpoint is None else str(args.checkpoint)
     jobs = [
-        (str(args.config), rule, seed, checkpoint, router)
+        (str(args.config), rule, seed, checkpoint, router, args.horizon)
         for rule in args.rules
         for seed in seeds
         if (rule, seed) not in done

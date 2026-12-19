@@ -67,6 +67,7 @@ from slap_mapd_coupling.training.spec import (
     build_experiment_config,
     build_study,
     load_spec,
+    override_spec,
 )
 
 
@@ -136,10 +137,13 @@ class PilotSetup:
 
 
 @lru_cache(maxsize=4)
-def pilot_setup(spec_path: str, router: str | None = None) -> PilotSetup:
+def pilot_setup(
+    spec_path: str, router: str | None = None, horizon: int | None = None
+) -> PilotSetup:
     """The setup of the spec at `spec_path`, built once per process. `router` is the folder of a
     checkpoint of a trained controller, such as .../PPO_x/checkpoint_000027, whose own spec
-    is then the spec."""
+    is then the spec. `horizon` plays episodes of that many steps instead of the spec's, which
+    for a long-run controller (16 000 steps) keeps an episode short enough to train on."""
     if router is None:
         spec, checkpoint = load_spec(Path(spec_path)), None
     else:
@@ -147,6 +151,8 @@ def pilot_setup(spec_path: str, router: str | None = None) -> PilotSetup:
         spec = load_run_spec(checkpoint.parents[2])
     if spec.arrival is None or spec.arrival.putaway != "robots":
         raise ValueError("the learned rule needs the arrival model with robots carrying put-away.")
+    if horizon is not None:
+        spec = override_spec(spec, horizon=horizon)
     return PilotSetup(spec, build_study(spec), checkpoint)
 
 
@@ -256,8 +262,9 @@ def training_episode(job: tuple) -> EpisodeBatch:
     optionally the folder of the router's checkpoint."""
     spec_path, policy_config, state_dict, seed, draw_seed, credit_mode, *rest = job
     router = rest[0] if rest else None
+    horizon = rest[1] if len(rest) > 1 else None
     torch.set_num_threads(1)
-    setup = pilot_setup(spec_path, router)
+    setup = pilot_setup(spec_path, router, horizon)
     policy = build_policy(setup, StoragePolicyConfig(**policy_config))
     policy.load_state_dict(state_dict)
     policy.eval()
@@ -420,6 +427,7 @@ def train(
     max_hours: float | None = None,
     update_threads: int = 2,
     router: Path | None = None,
+    horizon: int | None = None,
 ) -> Path:
     """Trains the storage policy for `iterations` iterations and returns the last checkpoint.
     Writes `settings.json`, one line per iteration to `progress.jsonl`, and checkpoints under
@@ -431,7 +439,7 @@ def train(
     ppo_config = ppo_config or StoragePPOConfig()
     policy_config = policy_config or StoragePolicyConfig()
     router_arg = None if router is None else str(router)
-    setup = pilot_setup(str(spec_path), router_arg)
+    setup = pilot_setup(str(spec_path), router_arg, horizon)
     seed_split = setup.study.seed_split
     train_seeds = split_seeds(seed_split).train
     torch.manual_seed(seed_split.training_seed)
@@ -458,6 +466,7 @@ def train(
                 "vertex_features": VERTEX_FEATURES,
                 "sku_features": SKU_FEATURES,
                 "router": router_arg,
+                "horizon": setup.spec.horizon,
                 "reward_scale_mean_trip_first_seed": setup.scenario(train_seeds[0]).storage_graph.mean_trip,
             },
             indent=2,
@@ -484,6 +493,7 @@ def train(
                         episodes_played,
                         ppo_config.credit,
                         router_arg,
+                        horizon,
                     )
                 )
                 episodes_played += 1
@@ -555,7 +565,9 @@ def evaluation_job(job: tuple) -> dict[str, Any]:
     under "rule" and its loaded time added."""
     spec_path, rule, seed, checkpoint, *rest = job
     torch.set_num_threads(1)
-    setup = pilot_setup(spec_path, rest[0] if rest else None)
+    setup = pilot_setup(
+        spec_path, rest[0] if rest else None, rest[1] if len(rest) > 1 else None
+    )
     if rule == "learned":
         if checkpoint is None:
             raise ValueError("the learned rule needs a checkpoint.")
