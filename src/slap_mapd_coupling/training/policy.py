@@ -61,6 +61,10 @@ class ModulePolicy:
         self._module.eval()  # type: ignore[union-attr]  # a TorchRLModule at run time
         self._episode_seed: Optional[int] = None
         self._record_runtime: Optional[Callable[[float], None]] = None
+        # A module with a memory keeps the state of each robot from turn to turn, cleared at
+        # every reset. A robot that has not chosen yet starts from the module's initial state.
+        self._stateful = bool(self._module.is_stateful())
+        self._state: dict[str, dict[str, torch.Tensor]] = {}
 
     def reset(
         self, episode_seed: int, record_runtime: Optional[Callable[[float], None]] = None
@@ -69,6 +73,7 @@ class ModulePolicy:
         call times go. None stops recording."""
         self._episode_seed = episode_seed
         self._record_runtime = record_runtime
+        self._state = {}
 
     def __call__(self, observations: Mapping[str, Mapping[str, Any]], t: int) -> dict[str, int]:
         """One legal slot for every robot in `observations`, keyed like it. The
@@ -81,9 +86,18 @@ class ModulePolicy:
             return {}
         # A fresh batch per call, since forward_inference can change it in place.
         batch = _batch([observations[a] for a in agent_ids], self._device)
+        if self._stateful:
+            batch = self._with_state(batch, agent_ids)
         with torch.no_grad():
             out = self._module._forward_inference(batch)
         logits = out[Columns.ACTION_DIST_INPUTS].detach().cpu().numpy()
+        if self._stateful:
+            # One step is a sequence of one: drop the time axis, and keep the state out.
+            logits = logits[:, 0]
+            for row, agent_id in enumerate(agent_ids):
+                self._state[agent_id] = {
+                    key: value[row].detach() for key, value in out[Columns.STATE_OUT].items()
+                }
 
         slots: dict[str, int] = {}
         for row, agent_id in enumerate(agent_ids):
@@ -96,6 +110,24 @@ class ModulePolicy:
         if self._record_runtime is not None:
             self._record_runtime(time.perf_counter() - start)
         return slots
+
+    def _with_state(self, batch: dict, agent_ids: Sequence[str]) -> dict:
+        """`batch` with a time axis of one step and the state each robot ended its last turn
+        with, or the initial state for a robot that has not chosen yet."""
+        initial = self._module.get_initial_state()
+        states = [self._state.get(agent_id, initial) for agent_id in agent_ids]
+        stacked = {
+            key: torch.stack([state[key] for state in states]).to(self._device or "cpu")
+            for key in initial
+        }
+        return {Columns.OBS: _with_time_axis(batch[Columns.OBS]), Columns.STATE_IN: stacked}
+
+
+def _with_time_axis(value: Any) -> Any:
+    """A batch of one step as RLlib gives it to a stateful module, [B, 1, ...]."""
+    if isinstance(value, dict):
+        return {key: _with_time_axis(item) for key, item in value.items()}
+    return value.unsqueeze(1)
 
 
 def _batch(rows: Sequence[Mapping[str, Any]], device: Optional[str] = None) -> dict:
