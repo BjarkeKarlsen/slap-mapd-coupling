@@ -82,6 +82,9 @@ class GNNEncoderConfig(BaseModel):
     # decentralised arm, and it must equal the pooling of the observations
     # (training/env.py::check_arm).
     pooling: Pooling
+    # The width of a vertex's input features. The routers use the eight vertex features, the
+    # default. The learned storage rule of the storage pilot has its own (models/storage_policy.py).
+    node_feature_dim: PositiveInt = NODE_FEATURE_DIM
 
 
 def _node_feature_vector(features: VertexFeatures) -> list[float]:
@@ -135,7 +138,7 @@ class GNNEncoder(nn.Module):
         self.config = config
         self.phi = nn.ModuleList()
         self.psi = nn.ModuleList()
-        prev_dim = NODE_FEATURE_DIM
+        prev_dim = config.node_feature_dim
         for _ in range(config.num_rounds):
             self.phi.append(nn.Sequential(nn.Linear(prev_dim * 2, config.hidden_width), nn.ReLU()))
             self.psi.append(
@@ -262,6 +265,17 @@ class GNNEncoder(nn.Module):
         sent = {location: self._embed_view(graph, location, view) for location, view in senders}
         zero = torch.zeros(self._node_embedding_dim)
         return h_w, torch.stack([sent.get(w, zero) for w in targets])
+
+    def embed_padded(
+        self,
+        node_features: torch.Tensor,
+        node_mask: torch.Tensor,
+        edge_index: torch.Tensor,
+        edge_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """h^(L) at every vertex of each of R padded views, [R, N, D], for a caller that builds
+        its own readout, as the learned storage rule does over the whole graph."""
+        return self._embed_padded(node_features, node_mask, edge_index, edge_mask)
 
     def _embed_padded(
         self,
