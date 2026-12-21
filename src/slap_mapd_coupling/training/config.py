@@ -196,6 +196,8 @@ def build_ppo_config(
     batch_on_cpu: bool = False,
     value_chunk_rows: Optional[int] = None,
     learner_cpus: int = 1,
+    memory_size: Optional[int] = None,
+    max_seq_len: int = 64,
 ) -> PPOConfig:
     """A PPOConfig for the learned controller `experiment_config.controller`.
     It registers the adapter of training/env.py, maps every robot to
@@ -309,6 +311,11 @@ def build_ppo_config(
         model_config["window_tables"] = window_tables.as_arrays()
     else:
         model_config["window_store"] = pool.as_config()
+    if memory_size is not None:
+        # An LSTM after the readout (models/memory.py). RLlib then trains on sequences of
+        # `max_seq_len` steps of one agent.
+        model_config["memory"] = {"size": memory_size}
+        model_config["max_seq_len"] = max_seq_len
     if value_chunk_rows is not None:
         if value_chunk_rows < 1:
             raise ValueError(f"value_chunk_rows must be positive, got {value_chunk_rows}.")

@@ -267,6 +267,11 @@ class EpisodeLog:
     overflow_units_by_update: list[int] = field(default_factory=list)
     # Arrival stock model only: the SKUs held at more than one storage vertex after each arrival.
     split_skus_by_update: list[int] = field(default_factory=list)
+    # Arrival stock model only: where the units of each pick came from, as (put-away task id,
+    # units) per lot it took from, oldest first. Put-away id 0 is a lot no put-away task
+    # delivered, the starting stock or an instant put-away. Read by the learned put-away rule's
+    # credit (storage/learned.py), never by the simulation.
+    pick_sources: dict[TaskId, list[tuple[TaskId, int]]] = field(default_factory=dict)
     # Arrival stock model only: after each arrival, the used capacity of the fullest shelf over
     # its capacity, and the mean of that share over the shelves, stock on its way counted.
     shelf_fill_peak_by_update: list[float] = field(default_factory=list)
@@ -353,7 +358,11 @@ class WarehouseMAPDEnv:
         storage_capacities: Mapping[VertexId, float],
         config: ExperimentConfig,
         assigner: Assigner | None = None,
+        putaway_rule: PutAwayRule | None = None,
     ) -> None:
+        """`putaway_rule` replaces the put-away rule the storage mode names. The learned rule
+        carries a network, so it is passed in rather than looked up, and storage_mode "learned"
+        requires it. It only applies under the arrival stock model."""
         self.graph = graph
         self.config = config
         self._skus = dict(skus)
@@ -400,10 +409,17 @@ class WarehouseMAPDEnv:
             else list(_running_sum(zipf_weights(len(self._sku_ids), config.demand_skew)))
         )
         # The arrival model's put-away rule, and each SKU's home shelf, which F_fix fills.
+        if putaway_rule is not None and config.stock_model != "arrival":
+            raise ValueError("putaway_rule only applies to stock_model='arrival'.")
         self._putaway_rule: PutAwayRule | None = None
         self._home: dict[SkuId, VertexId] = {}
         if config.stock_model == "arrival":
-            self._putaway_rule = get_putaway_rule(config.storage_mode)
+            if putaway_rule is not None:
+                self._putaway_rule = putaway_rule
+            elif config.storage_mode == "learned":
+                raise ValueError("storage_mode='learned' needs the rule passed as putaway_rule.")
+            else:
+                self._putaway_rule = get_putaway_rule(config.storage_mode)
             self._home = (
                 _popularity_homes(graph, list(self._storage_capacities), self._sku_ids)
                 if config.fixed_homes == "popularity"
@@ -511,10 +527,11 @@ class WarehouseMAPDEnv:
             capacities=self._storage_capacities,
             counts=self._initial_counts,
         )
-        # Arrival stock model only: the units on each shelf as [arrival step, units] lots, oldest
-        # first, for the age of a unit when it is picked. Never read by the simulation.
+        # Arrival stock model only: the units on each shelf as [arrival step, units, put-away task
+        # id] lots, oldest first, for the age of a unit when it is picked and where it came from.
+        # Id 0 means no put-away task delivered the lot. Never read by the simulation.
         self._lots: dict[tuple[SkuId, VertexId], list[list[int]]] = {
-            (sku_id, v): [[0, count]]
+            (sku_id, v): [[0, count, 0]]
             for sku_id, per_vertex in self._initial_counts.items()
             for v, count in per_vertex.items()
             if count > 0
@@ -790,8 +807,9 @@ class WarehouseMAPDEnv:
             options["trip"] = True
         if self.config.storage_mode == "random":
             options["rng"] = self._putaway_rng
-        if self.config.storage_mode == "congestion":
-            # [A93]: congestion-aware storage reads omega_hat_t, not mu_hat_t and w_hat_t.
+        if self.config.storage_mode in ("congestion", "learned"):
+            # [A93]: congestion-aware storage reads omega_hat_t, not mu_hat_t and w_hat_t. The
+            # learned rule reads the same signal.
             options["shelf_standing_still"] = self._shelf_still.estimate()
         if refill_units is not None:
             options["refill_units"] = refill_units
@@ -850,7 +868,7 @@ class WarehouseMAPDEnv:
                     self._next_task_id += 1
         else:
             for sku_id, v, units in placed:
-                self._lots.setdefault((sku_id, v), []).append([arrival_t, units])
+                self._lots.setdefault((sku_id, v), []).append([arrival_t, units, 0])
             self.storage = result.storage
         if self.config.cold_stock_top_k is not None:
             self.log.cold_prime_share_by_update.append(self._cold_prime_share(arrival_t))
@@ -974,7 +992,7 @@ class WarehouseMAPDEnv:
         self.storage = StorageState(
             skus=self._skus, capacities=self._storage_capacities, counts=counts
         )
-        self._take_units(task.sku, task.pickup_vertex, task.quantity, t)
+        self._take_units(task.sku, task.pickup_vertex, task.quantity, t, task.task_id)
 
     def _shelve(self, task: Task, t: int) -> None:
         """A put-away delivered at t: its units move from x^in_t onto the shelf, as a lot that
@@ -989,7 +1007,9 @@ class WarehouseMAPDEnv:
         self.storage = StorageState(
             skus=self._skus, capacities=self._storage_capacities, counts=counts
         )
-        self._lots.setdefault((task.sku, task.delivery_vertex), []).append([t, task.quantity])
+        self._lots.setdefault((task.sku, task.delivery_vertex), []).append(
+            [t, task.quantity, task.task_id]
+        )
 
     def _cold_prime_share(self, t: int) -> float:
         """The share of the prime shelves' capacity that holds units of SKUs outside the top
@@ -1012,12 +1032,17 @@ class WarehouseMAPDEnv:
         )
         return cold / sum(self._storage_capacities[v] for v in prime)
 
-    def _take_units(self, sku_id: SkuId, vertex: VertexId, units: int, t: int) -> None:
-        """Take `units` from the shelf's lots, oldest first, and log their ages. Units with no
-        lot, which only a test that sets the stock by hand leaves, are not counted."""
+    def _take_units(
+        self, sku_id: SkuId, vertex: VertexId, units: int, t: int, task_id: TaskId | None = None
+    ) -> None:
+        """Take `units` from the shelf's lots, oldest first, and log their ages, and with
+        `task_id` the lots the pick took them from. Units with no lot, which only a test that
+        sets the stock by hand leaves, are not counted."""
         lots = self._lots.get((sku_id, vertex), [])
         while units and lots:
             taken = min(units, lots[0][1])
+            if task_id is not None:
+                self.log.pick_sources.setdefault(task_id, []).append((lots[0][2], taken))
             self.log.picked_unit_age_sum += taken * (t - lots[0][0])
             self.log.picked_units += taken
             lots[0][1] -= taken

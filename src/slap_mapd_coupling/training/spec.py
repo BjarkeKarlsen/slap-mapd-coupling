@@ -320,6 +320,10 @@ class ModelSettings(BaseModel):
     num_rounds: PositiveInt
     hidden_width: PositiveInt
     head_hidden_width: PositiveInt
+    # A memory after the readout (models/memory.py), the size of its LSTM. None is the policy
+    # without memory. `max_seq_len` is the steps of a sequence RLlib trains the memory on.
+    memory_size: PositiveInt | None = None
+    max_seq_len: PositiveInt = 64
 
 
 class ArmSettings(BaseModel):
@@ -1127,4 +1131,6 @@ def build_study_ppo_config(
         batch_on_cpu=batch_on_cpu,
         value_chunk_rows=value_chunk_rows,
         learner_cpus=learner_cpus,
+        memory_size=spec.model.memory_size,
+        max_seq_len=spec.model.max_seq_len,
     )
