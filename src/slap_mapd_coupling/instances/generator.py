@@ -82,7 +82,7 @@ class GeneratorParams(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    layout: Literal["v1", "v2"] = "v1"
+    layout: Literal["v1", "v2", "ma_grid"] = "v1"
 
     max_num_aisles: PositiveInt | None = None
     max_aisle_length: PositiveInt | None = None
@@ -163,6 +163,8 @@ class GeneratorParams(BaseModel):
         if minimum_cost > maximum_cost:
             raise ValueError("edge_cost_range must be ordered as (minimum, maximum).")
 
+        if self.layout == "ma_grid":
+            return self._ma_grid_request_must_be_feasible()
         if self.layout == "v2":
             return self._v2_request_must_be_feasible()
 
@@ -223,6 +225,45 @@ class GeneratorParams(BaseModel):
                 "of storage, delivery, receiving and parking role vertices."
             )
 
+        return self
+
+    def _ma_grid_request_must_be_feasible(self) -> "GeneratorParams":
+        """Layout ma_grid (instances/ma_grid.py): the roles are counted, the grid is fixed."""
+        for name in (
+            "max_num_aisles",
+            "max_aisle_length",
+            "max_num_cross_aisles",
+            "num_aisles",
+            "rack_rows",
+            "num_blocks",
+            "num_transit_vertices",
+        ):
+            if getattr(self, name) is not None:
+                raise ValueError(f"{name} does not apply to layout='ma_grid', the grid is fixed.")
+        if self.num_storage_vertices is None:
+            raise ValueError("layout='ma_grid' requires num_storage_vertices.")
+        if self.one_way_fraction != 0.0 or self.random_edge_costs:
+            raise ValueError("layout='ma_grid' has two-way edges of one cost.")
+        if (
+            self.station_placement != "front_wall"
+            or self.dock_placement != "corner"
+            or self.lower_block != "full"
+            or self.links_per_aisle_pair != 1
+        ):
+            raise ValueError(
+                "station_placement, dock_placement, lower_block and links_per_aisle_pair do not "
+                "apply to layout='ma_grid', the workstations stand on the bottom wall and the "
+                "docks on the left wall."
+            )
+        if self.min_internal_role_vertices or not self.role_backbone:
+            raise ValueError(
+                "min_internal_role_vertices and role_backbone only apply to layout='v1'."
+            )
+        if self.num_delivery_vertices % self.workstations_per_section:
+            raise ValueError(
+                f"{self.num_delivery_vertices} workstations do not make whole sections of "
+                f"{self.workstations_per_section}."
+            )
         return self
 
     def _v2_request_must_be_feasible(self) -> "GeneratorParams":
@@ -301,7 +342,7 @@ class GeneratedInstance(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    layout: Literal["v1", "v2"] = "v1"
+    layout: Literal["v1", "v2", "ma_grid"] = "v1"
     graph: WarehouseGraph
     positions: dict[VertexId, Position]
     # Aisle number of every vertex, left to right from 0. Cross-aisle vertices
@@ -334,7 +375,7 @@ class GeneratedInstance(BaseModel):
         if len(set(self.positions.values())) != len(self.positions):
             raise ValueError("Every graph vertex must have a unique display position.")
 
-        if self.layout == "v2":
+        if self.layout in ("v2", "ma_grid"):
             walkable = sum(
                 not vertex.role.is_task_endpoint for vertex in self.graph.vertices.values()
             )
@@ -568,6 +609,11 @@ def _build(params: GeneratorParams) -> GeneratedInstance:
     """
     if params.layout == "v2":
         return _build_v2(params)
+    if params.layout == "ma_grid":
+        # Imported here, since ma_grid builds on this module.
+        from slap_mapd_coupling.instances.ma_grid import build_ma_grid
+
+        return build_ma_grid(params)
     last_reason = ""
     for attempt in range(_MAX_TOPOLOGY_ATTEMPTS):
         instance, last_reason = _try_build(params, attempt)
