@@ -196,6 +196,8 @@ class ActionMaskingTorchRLModule(ActionMaskingRLModule, DefaultPPOTorchRLModule)
         rows = len(next(iter(obs.values())))
         model_config = self.model_config if isinstance(self.model_config, dict) else {}
         chunk_rows = model_config.get("value_chunk_rows", VALUE_CHUNK_ROWS)
+        if self.is_stateful():
+            return self._stateful_values(batch, obs, rows, chunk_rows)
         device = next(self.parameters()).device
         on_device = all(value.device == device for value in obs.values())
         table_of = getattr(self, "message_table", None)
@@ -211,6 +213,30 @@ class ActionMaskingTorchRLModule(ActionMaskingRLModule, DefaultPPOTorchRLModule)
                 }
                 chunks.append(super().compute_values({**batch, Columns.OBS: part, **extra}))
         # On the batch's device, so the advantages land where the batch is.
+        return torch.cat(chunks).to(next(iter(obs.values())).device)
+
+    def _stateful_values(
+        self, batch: Dict[str, TensorType], obs: dict, sequences: int, chunk_rows: int
+    ) -> TensorType:
+        """The value pass of a module with a memory. The batch is [B, T, ...], B sequences of T
+        steps, and a sequence is never cut, so the chunks are cut along B and each carries the
+        state its sequences start from and their loss mask. A chunk holds about `chunk_rows`
+        steps. The value of a step depends on its own sequence only, so this gives the same
+        result as one pass, and without gradients like the chunked path above."""
+        device = next(self.parameters()).device
+        steps = next(iter(obs.values())).shape[1]
+        per_chunk = max(1, chunk_rows // max(steps, 1))
+        chunks = []
+        with torch.no_grad():
+            for start in range(0, sequences, per_chunk):
+                stop = start + per_chunk
+                part = {Columns.OBS: {k: v[start:stop].to(device) for k, v in obs.items()}}
+                part[Columns.STATE_IN] = {
+                    k: v[start:stop].to(device) for k, v in batch[Columns.STATE_IN].items()
+                }
+                if Columns.LOSS_MASK in batch:
+                    part[Columns.LOSS_MASK] = batch[Columns.LOSS_MASK][start:stop].to(device)
+                chunks.append(super().compute_values(part))
         return torch.cat(chunks).to(next(iter(obs.values())).device)
 
     def _preprocess_batch(

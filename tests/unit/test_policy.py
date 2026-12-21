@@ -171,6 +171,9 @@ class _CountingModule:
         self._module.eval()
         return self
 
+    def is_stateful(self):
+        return self._module.is_stateful()
+
     def _forward_inference(self, batch):
         self.batch_sizes.append(batch[Columns.OBS]["action_mask"].shape[0])
         return self._module._forward_inference(batch)
