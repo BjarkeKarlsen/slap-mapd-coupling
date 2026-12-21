@@ -14,8 +14,8 @@ the first `--seeds` test seeds, one row per (rule, seed) in OUT/rows.jsonl, writ
 episode ends, so a run started again skips the rows already there. OUT/summary.md gives the
 check and the means over seeds per rule, the paired difference of learned against every other
 rule on the seeds where both keep up, with its 95 % t interval, and the diagnostics. The pilot is
-read like any run (notes/measures_catalogue.md in thesis-progress): the check, then the pick
-service time, then the put-away service time. Nothing is decided here.
+read like any run: the check, then the pick service time, then the put-away service time.
+Nothing is decided here.
 """
 
 from __future__ import annotations
@@ -40,8 +40,8 @@ from slap_mapd_coupling.training.storage_ppo import (
 
 ROWS = "rows.jsonl"
 SUMMARY = "summary.md"
-# The summary's columns, in the order a run is read (notes/measures_catalogue.md in
-# thesis-progress): the check, the result, its cost, then where the pick time went.
+# The summary's columns, in the order a run is read: the check, the result, its cost, then
+# where the pick time went.
 MEASURES = (
     ("pick service", "mean_service_time"),
     ("put-away service", "mean_putaway_service_time"),

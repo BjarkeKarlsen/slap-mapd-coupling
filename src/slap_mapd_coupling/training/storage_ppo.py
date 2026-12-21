@@ -87,7 +87,7 @@ class StoragePPOConfig(BaseModel):
     # "loaded" credits a choice with the loaded time of its put-away and of the picks of its
     # units (the first pilot's reward). "service" credits the same tasks with their whole
     # service time, release to finish, so a put-away waiting for a taken shelf counts its wait
-    # (chosen 2026-10-23, option A in thesis-progress's learned_storage_pilot_plan.md).
+    # (chosen 2026-10-23, option A of the pilot plan).
     # "putaway" credits the put-away's loaded time alone, the check with a known best answer.
     credit: Literal["loaded", "service", "putaway"] = "loaded"
 
@@ -258,7 +258,7 @@ class EpisodeBatch:
     log_probs: np.ndarray  # [n]
     values: np.ndarray  # [n]
     rewards: np.ndarray  # [n]
-    mean_service_time: float | None  # the result, eq:meanservice
+    mean_service_time: float | None  # the result, the mean service time
     mean_putaway_service_time: float | None  # its reported cost
     keeps_up: bool | None  # the keep-up check, picks and put-aways separately ([A59])
     loaded: LoadedSummary  # the credit's own measure, not a thesis measure
